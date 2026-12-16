@@ -1,5 +1,6 @@
 import Foundation
 import SystemConfiguration
+import NativeUSB
 
 public struct ModemSnapshot: Sendable {
     public var status: String
@@ -39,6 +40,7 @@ public actor ModemEngine {
     private let store: MessageStore
     private let discover: () throws -> [USBDevice]
     private let connect: (USBDevice) throws -> ATSession
+    private let reenumerate: (UInt64) -> UInt32
     private var session: ATSession?
     private var deviceID: UInt64?
     private var sim: String?
@@ -50,11 +52,13 @@ public actor ModemEngine {
     private var setupActive = false
     public init(directory: URL) throws {
         store = try MessageStore(directory: directory)
+        reenumerate = nm_reenumerate
         discover = USBDevice.inventory
         connect = { try ATSession(device: $0) }
         setup = DeviceSetup(directory: directory, discover: USBDevice.inventory, connect: { try ATSession(device: $0) })
     }
-    init(directory: URL, discover: @escaping () throws -> [USBDevice], connect: @escaping (USBDevice) throws -> ATSession) throws {
+    init(directory: URL, discover: @escaping () throws -> [USBDevice], connect: @escaping (USBDevice) throws -> ATSession, reenumerate: @escaping (UInt64) -> UInt32 = { _ in 1 }) throws {
+        self.reenumerate = reenumerate
         store = try MessageStore(directory: directory); self.discover = discover; self.connect = connect
         setup = DeviceSetup(directory: directory, discover: discover, connect: connect)
     }
@@ -147,6 +151,59 @@ public actor ModemEngine {
     public func replyTarget(id: String) throws -> (String, String) {
         guard let message = store.message(id: id), message.state == .received, message.complete else { throw ModemError.message("未找到可回复的短信") }
         return (message.peer, message.sim)
+    }
+    public struct RecoveryTicket: Sendable {
+        fileprivate let originalID: UInt64
+        fileprivate let location: UInt32
+        fileprivate let identity: SetupIdentity?
+        public let message: String
+    }
+
+    private func offlineDevice(_ id: UInt64, _ offline: @Sendable () -> Bool) throws -> USBDevice {
+        guard !setupActive, !Task.isCancelled, offline() else {
+            throw ModemError.message("网卡状态已变化或正在初始化，已停止恢复")
+        }
+        let devices = try discover()
+        guard devices.count == 1, let device = devices.first, device.registryID == id else {
+            throw ModemError.message("模块已变化，未执行恢复")
+        }
+        return device
+    }
+
+    // Release the AT interface before attempting a non-seizing USB reopen.
+    // If AT is wedged, a changed registry ID can never authorize a later reboot.
+    public func reconnectUSB(registryID: UInt64, allowFallback: Bool,
+                             stillOffline: @Sendable () -> Bool) throws -> RecoveryTicket {
+        let device = try offlineDevice(registryID, stillOffline)
+        disconnect()
+        let identity = allowFallback ? try? DeviceSetup.identify(connect(device)) : nil
+        _ = try offlineDevice(registryID, stillOffline)
+        let result = reenumerate(registryID)
+        let message = result == 0 ? "已请求重新识别 USB，等待网卡和地址恢复"
+            : String(format: "系统未能重连 USB（0x%08x）", result)
+        return RecoveryTicket(originalID: registryID, location: device.location, identity: identity, message: message)
+    }
+
+    public func restartOfflineModem(registryID: UInt64, after ticket: RecoveryTicket?,
+                                    stillOffline: @Sendable () -> Bool) throws -> String {
+        let device = try offlineDevice(registryID, stillOffline)
+        disconnect()
+        let channel = try connect(device)
+        let identity = try DeviceSetup.identify(channel)
+        guard identity.usbMode == 1 else { throw ModemError.message("模块未配置 ECM，未重启") }
+        if let ticket {
+            guard ticket.location == device.location,
+                  ticket.identity.map({ $0 == identity }) ?? (ticket.originalID == registryID) else {
+                throw ModemError.message("无法确认仍是原模块，已取消自动重启")
+            }
+        }
+        _ = try offlineDevice(registryID, stillOffline)
+        do {
+            _ = try channel.command("AT+CFUN=1,1", timeout: 3)
+            return "已请求模块重启，等待网卡重新连接"
+        } catch {
+            return "重启响应未确认，可能已断开重启。请等待，不会重复发送。"
+        }
     }
     public func inspectDeviceSetup() throws -> DeviceSetupReport {
         setupActive = true

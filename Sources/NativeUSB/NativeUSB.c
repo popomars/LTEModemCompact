@@ -115,3 +115,69 @@ void nm_close(NMUSB *usb) {
     (*usb->interface)->Release(usb->interface);
     free(usb);
 }
+
+// Return a retained parent only for the verified composite device and its ECM driver.
+static io_service_t ecm_parent(uint64_t registry_id, char *name, size_t capacity) {
+    io_service_t at = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registry_id));
+    io_service_t parent = IO_OBJECT_NULL;
+    NMDevice device;
+    if (!at) return IO_OBJECT_NULL;
+    if (supported(at, &device)) IORegistryEntryGetParentEntry(at, kIOServicePlane, &parent);
+    IOObjectRelease(at);
+    if (!parent) return IO_OBJECT_NULL;
+    io_iterator_t children = IO_OBJECT_NULL;
+    int matched = 0;
+    if (IOObjectConformsTo(parent, "IOUSBHostDevice") &&
+        IORegistryEntryGetChildIterator(parent, kIOServicePlane, &children) == KERN_SUCCESS) {
+        io_service_t child;
+        while ((child = IOIteratorNext(children))) {
+            int cls, sub, number;
+            if (IOObjectConformsTo(child, "IOUSBHostInterface") &&
+                property(child, CFSTR("bInterfaceNumber"), &number) && number == 4 &&
+                property(child, CFSTR("bInterfaceClass"), &cls) && cls == 2 &&
+                property(child, CFSTR("bInterfaceSubClass"), &sub) && sub == 6) {
+                CFTypeRef bsd = IORegistryEntrySearchCFProperty(child, kIOServicePlane,
+                    CFSTR("BSD Name"), kCFAllocatorDefault, kIORegistryIterateRecursively);
+                if (bsd && CFGetTypeID(bsd) == CFStringGetTypeID() &&
+                    CFStringGetCString(bsd, name, capacity, kCFStringEncodingASCII)) matched++;
+                if (bsd) CFRelease(bsd);
+            }
+            IOObjectRelease(child);
+        }
+        IOObjectRelease(children);
+    }
+    if (matched == 1) return parent;
+    IOObjectRelease(parent);
+    return IO_OBJECT_NULL;
+}
+
+int nm_ecm_name(uint64_t registry_id, char *name, size_t capacity) {
+    io_service_t parent = ecm_parent(registry_id, name, capacity);
+    if (!parent) return 0;
+    IOObjectRelease(parent);
+    return 1;
+}
+
+uint32_t nm_reenumerate(uint64_t registry_id) {
+    char name[64];
+    io_service_t parent = ecm_parent(registry_id, name, sizeof(name));
+    if (!parent) return kIOReturnNoDevice;
+    IOCFPlugInInterface **plugin = NULL;
+    SInt32 score = 0;
+    IOReturn result = IOCreatePlugInInterfaceForService(parent, kIOUSBDeviceUserClientTypeID,
+        kIOCFPlugInInterfaceID, &plugin, &score);
+    IOObjectRelease(parent);
+    if (result != kIOReturnSuccess || !plugin) return result ? result : kIOReturnUnsupported;
+    IOUSBDeviceInterface500 **device = NULL;
+    HRESULT query = (*plugin)->QueryInterface(plugin, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID500), (LPVOID *)&device);
+    (*plugin)->Release(plugin);
+    if (query != S_OK || !device) return kIOReturnUnsupported;
+    // No seize, capture, unbind, or change to persistent device settings.
+    result = (*device)->USBDeviceOpen(device);
+    if (result == kIOReturnSuccess) {
+        result = (*device)->USBDeviceReEnumerate(device, 0);
+        if (result != kIOReturnSuccess) (*device)->USBDeviceClose(device);
+    }
+    (*device)->Release(device);
+    return result;
+}

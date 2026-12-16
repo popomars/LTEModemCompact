@@ -43,7 +43,36 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
     private var task: Task<Void, Never>?
     var onStatus: ((String) -> Void)?
     var onOpen: (() -> Void)?
-    var sleeping = false
+    private(set) var sleeping = false
+    @Published private(set) var recoveryBusy = false
+    @Published private(set) var recoveryNotice = ""
+    @Published private(set) var wakeLink: WakeLink?
+    @Published var recoverOnWake = UserDefaults.standard.object(forKey: "recoverOnWake") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(recoverOnWake, forKey: "recoverOnWake")
+            if !recoverOnWake { wakeTask?.cancel(); pendingRecovery = nil }
+        }
+    }
+    @Published var restartAfterReconnect = UserDefaults.standard.bool(forKey: "restartAfterReconnect") {
+        didSet {
+            UserDefaults.standard.set(restartAfterReconnect, forKey: "restartAfterReconnect")
+            if !restartAfterReconnect { wakeTask?.cancel() }
+        }
+    }
+    private func recordRecovery(_ event: String) {
+        // Fixed status codes only. No device identity, locations, addresses or messages.
+        UserDefaults.standard.set(event, forKey: "lastWakeRecovery")
+        UserDefaults.standard.set(Date(), forKey: "lastWakeRecoveryDate")
+    }
+    private var pendingRecovery: WakeRecovery?
+    private var wakeTask: Task<Void, Never>?
+    private var sleepTask: Task<Void, Never>?
+    private var powerGeneration = 0
+    private var recoveringFromSleep = false
+    var canRecover: Bool {
+        !demo && !sleeping && !recoveringFromSleep && !recoveryBusy && !setupActive &&
+            !networkBusy && !sending && wakeLink?.state == .inactive
+    }
     init(directory: URL, demo: Bool) throws {
         self.demo = demo
         self.directory = directory
@@ -66,10 +95,13 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
         center.setNotificationCategories([UNNotificationCategory(identifier: "incomingSMS", actions: [reply], intentIdentifiers: [], options: [])])
         task = Task { [weak self] in
             while !Task.isCancelled {
-                if let self, !self.sleeping {
+                if let self, !self.sleeping, !self.recoveryBusy, !self.recoveringFromSleep {
+                    let generation = self.powerGeneration
                     let next = await self.engine.poll()
                     guard !Task.isCancelled else { return }
-                    self.snapshot = next; self.onStatus?(next.status)
+                    if generation == self.powerGeneration && !self.sleeping && !self.recoveryBusy {
+                        self.snapshot = next; self.onStatus?(next.status)
+                    }
                     for message in next.newMessages { await self.notify(message) }
                 }
                 do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
@@ -87,7 +119,7 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
         Task { await refreshNotifications() }
     }
     func inspectSetup() {
-        guard !demo, !setupBusy, !sending else { return }
+        guard !demo, !setupBusy, !sending, !recoveryBusy, !sleeping, !recoveringFromSleep else { return }
         setupActive = true; setupBusy = true; setupReport = nil
         setupNotice = "正在检查设备，短信暂时暂停…"
         Task {
@@ -121,16 +153,22 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
     }
     func refreshNetwork() async {
         guard !demo, !networkRefreshing, !sleeping else { return }
+        let generation = powerGeneration
         networkRefreshing = true
         defer { networkRefreshing = false }
         let directory = self.directory
         let values = await Task.detached(priority: .utility) {
             let network = NetworkMonitor.read()
             let counters = TrafficMonitor.read(names: network.links.filter(\.active).map(\.name))
-            return (network, NetworkPriority.read(directory: directory), counters, ProcessInfo.processInfo.systemUptime)
+            return (network, NetworkPriority.read(directory: directory), counters, ProcessInfo.processInfo.systemUptime, WakeLink.read())
         }.value
-        guard !Task.isCancelled, !sleeping else { return }
+        guard !Task.isCancelled, !sleeping, generation == powerGeneration else { return }
         network = values.0; priority = values.1
+        wakeLink = values.4
+        if !recoveryNotice.isEmpty, wakeLink?.state == .ready, recoveryNotice != "模块网卡已取得本地地址" {
+            recordRecovery("address-acquired")
+            recoveryNotice = "模块网卡已取得本地地址"
+        }
         traffic = await trafficTracker.sample(values.2, uptime: values.3)
     }
     func resetTraffic() {
@@ -141,7 +179,7 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
         }
     }
     func setNetworkPreference(_ preference: NetworkPreference?) {
-        guard !demo, !networkBusy else { return }
+        guard !demo, !networkBusy, !recoveryBusy else { return }
         networkBusy = true; networkNotice = "等待系统应用网络设置…"
         let directory = self.directory
         Task {
@@ -179,6 +217,7 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
     }
     func send(to number: String, text: String, sim: String) async -> Bool {
         guard !demo else { error = "演示模式不会发送短信"; return false }
+        guard !sleeping, !recoveringFromSleep, !recoveryBusy else { error = "正在恢复模块连接，请稍后再发送"; return false }
         guard !sending, !setupActive else { error = "初始化期间短信暂停，请先结束初始化"; return false }
         sending = true; error = ""
         defer { sending = false }
@@ -220,6 +259,122 @@ enum WorkspaceSection: String, CaseIterable { case sms = "短信", network = "�
             } else if action == UNNotificationDefaultActionIdentifier { self.onOpen?() }
         }
     }
-    func stop() async { networkTask?.cancel(); networkTask = nil; task?.cancel(); task = nil; await engine.disconnect() }
-    func releaseForSleep() { sleeping = true; Task { await trafficTracker.suspend(); await engine.disconnect() } }
+    func stop() async {
+        wakeTask?.cancel()
+        networkTask?.cancel(); networkTask = nil; task?.cancel(); task = nil
+        await engine.disconnect()
+    }
+
+    func releaseForSleep() {
+        guard !demo, !sleeping else { return }
+        powerGeneration += 1
+        sleeping = true
+        wakeTask?.cancel()
+        pendingRecovery = recoverOnWake && !setupActive && !sending && !recoveryBusy && !networkBusy
+            ? WakeRecovery(beforeSleep: wakeLink) : nil
+        recoveryNotice = ""
+        let previous = sleepTask
+        sleepTask = Task {
+            await previous?.value
+            await engine.disconnect()
+            await trafficTracker.suspend()
+        }
+    }
+
+    func resumeAfterWake() {
+        guard !demo, sleeping else { return }
+        sleeping = false
+        recoveringFromSleep = true
+        let generation = powerGeneration
+        let plan = pendingRecovery
+        pendingRecovery = nil
+        let cleanup = sleepTask
+        wakeTask = Task {
+            await cleanup?.value
+            guard generation == powerGeneration, !sleeping else { return }
+            recoveringFromSleep = false
+            guard !Task.isCancelled else { return }
+            await refreshNetwork()
+            guard var plan, recoverOnWake, !Task.isCancelled else { return }
+            recordRecovery("observing")
+            let start = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled && !sleeping && recoverOnWake {
+                let link = WakeLink.read()
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                switch plan.observe(link, elapsed: elapsed, busy: sending || setupActive || networkBusy || recoveryBusy) {
+                case .stop:
+                    recordRecovery(link?.state == .ready ? "ready-without-intervention" : "skipped")
+                    return
+                case .wait: break
+                case .reconnect(let port):
+                    let fallback = restartAfterReconnect
+                    guard let ticket = await recover(port: port, reboot: false, allowFallback: fallback),
+                          fallback, !Task.isCancelled else { return }
+                    await waitForReconnect(ticket)
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    private func waitForReconnect(_ ticket: ModemEngine.RecoveryTicket) async {
+        let start = ProcessInfo.processInfo.systemUptime
+        var fallback = RestartFallback()
+        while !Task.isCancelled && !sleeping && recoverOnWake && restartAfterReconnect {
+            let link = WakeLink.read()
+            let decision = fallback.observe(link, elapsed: ProcessInfo.processInfo.systemUptime - start,
+                                            busy: sending || setupActive || networkBusy || recoveryBusy)
+            switch decision {
+            case .wait: break
+            case .stop: return
+            case .restart(let port):
+                _ = await recover(port: port, reboot: true, ticket: ticket)
+                return
+            }
+            do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+        }
+    }
+
+    func manualRecovery(port: ModemPort, reboot: Bool) {
+        guard canRecover, wakeLink?.port == port else { return }
+        wakeTask?.cancel()
+        wakeTask = Task { _ = await recover(port: port, reboot: reboot) }
+    }
+
+    private func recover(port: ModemPort, reboot: Bool, allowFallback: Bool = false,
+                         ticket: ModemEngine.RecoveryTicket? = nil) async -> ModemEngine.RecoveryTicket? {
+        guard !demo, !sleeping, !sending, !setupActive, !networkBusy, !recoveryBusy, !Task.isCancelled else { return nil }
+        recoveryBusy = true
+        recordRecovery(reboot ? "restart-check" : "usb-check")
+        defer { recoveryBusy = false }
+        recoveryNotice = reboot ? "正在请求模块重启…" : "正在重新连接 USB…"
+        let generation = powerGeneration
+        let offline: @Sendable () -> Bool = {
+            guard let live = WakeLink.read() else { return false }
+            return live.port == port && live.state == .inactive
+        }
+        var result: ModemEngine.RecoveryTicket?
+        do {
+            let message: String
+            if reboot {
+                message = try await engine.restartOfflineModem(registryID: port.registryID, after: ticket, stillOffline: offline)
+            } else {
+                let request = try await engine.reconnectUSB(registryID: port.registryID, allowFallback: allowFallback, stillOffline: offline)
+                result = request
+                message = request.message
+            }
+            if generation == powerGeneration {
+                recoveryNotice = message
+                recordRecovery(reboot ? "restart-attempted" : "usb-attempted")
+            }
+        } catch {
+            if generation == powerGeneration {
+                recoveryNotice = error.localizedDescription
+                recordRecovery("stopped-before-request")
+            }
+        }
+        await refreshNetwork()
+        return result
+    }
 }

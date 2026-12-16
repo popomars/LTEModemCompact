@@ -3,6 +3,8 @@ import NetworkCore
 
 struct NetworkPane: View {
     @ObservedObject var controller: Controller
+    @State private var recoveryPort: ModemPort?
+    @State private var confirmReboot = false
     @State private var confirmResetTraffic = false
     var body: some View {
         ScrollView {
@@ -28,6 +30,38 @@ struct NetworkPane: View {
                             }
                         }
                         Text("取得本地地址只证明 USB 链路已建立。当前页面不将它标记为 4G 互联网验证成功。").font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }
+                GroupBox("合盖与唤醒") {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Toggle("唤醒后自动重连离线的 USB 网卡", isOn: $controller.recoverOnWake)
+                            .disabled(controller.demo || controller.recoveryBusy)
+                        Text("需保持应用运行。开盖后先等待系统恢复。若之前可用的同一网卡持续离线，尝试一次 USB 重连，模块的其他接口也会短暂断开。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("重连后仍离线时，自动软重启模块一次", isOn: $controller.restartAfterReconnect)
+                            .disabled(controller.demo || controller.recoveryBusy || !controller.recoverOnWake)
+                        Text("重连后至少再等 20 秒，仍离线才会尝试。重启会中断模块的网络、短信和调试接口。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack {
+                            Button("重新连接 USB") {
+                                if let port = controller.wakeLink?.port { controller.manualRecovery(port: port, reboot: false) }
+                            }
+                            Button("重启模块…") {
+                                recoveryPort = controller.wakeLink?.port
+                                confirmReboot = true
+                            }
+                            if controller.recoveryBusy { ProgressView().controlSize(.small) }
+                        }.disabled(!controller.canRecover)
+                        .confirmationDialog("要重启这只 4G 模块吗？", isPresented: $confirmReboot, titleVisibility: .visible) {
+                            Button("重启模块", role: .destructive) {
+                                if let port = recoveryPort { controller.manualRecovery(port: port, reboot: true) }
+                            }
+                        } message: { Text("模块的网络、短信和调试接口都会断开。请关闭使用该模块的其他客户端。Mac 不会重启。") }
+                        if !controller.recoveryNotice.isEmpty {
+                            Text(controller.recoveryNotice).textSelection(.enabled)
+                        }
+                        Text("只有单只模块的网卡明确离线时才能操作。若 USB 重连无效，可手动重启模块。若系统已找不到模块，请检查配件许可或重新插拔。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
                 }
                 GroupBox("网卡流量") {

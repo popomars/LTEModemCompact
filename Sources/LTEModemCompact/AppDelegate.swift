@@ -32,7 +32,7 @@ import SwiftUI
         controller.onOpen = { [weak self] in self?.openWindow() }
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.controller.releaseForSleep() } })
-        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.controller.sleeping = false } })
+        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.controller.resumeAfterWake() } })
         controller.start()
         if controller.demo || ProcessInfo.processInfo.arguments.contains("--show") { openWindow() }
     }

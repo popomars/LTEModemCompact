@@ -15,7 +15,13 @@ do {
         let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/NativeModem", isDirectory: true)
         let priority = NetworkPriority.read(directory: directory)
         let counters = TrafficMonitor.read(names: state.links.filter(\.active).map(\.name))
-        let report: [String: Any] = ["traffic_counters": counters.map { ["interface": $0.name, "received_bytes": $0.received, "sent_bytes": $0.sent] as [String: Any] }, "primary_interface": state.primaryInterface ?? "unknown", "priority": priority.summary, "can_prefer_wifi": priority.canPreferWiFi, "can_prefer_cellular": priority.canPreferCellular, "milestone": 1, "status": state.status, "network": state.network, "device_count": state.deviceCount, "has_local_address": state.hasLocalAddress, "opens_usb": false, "sends_at": false]
+        let wake = WakeLink.read()
+        let prefs = UserDefaults.standard.persistentDomain(forName: "live.lepus.NativeModem") ?? [:]
+        let report: [String: Any] = ["last_recovery": prefs["lastWakeRecovery"] as? String ?? "none",
+            "last_recovery_time": (prefs["lastWakeRecoveryDate"] as? Date)?.description ?? "none",
+            "auto_usb": prefs["recoverOnWake"] as? Bool ?? true,
+            "auto_restart": prefs["restartAfterReconnect"] as? Bool ?? false,
+            "wake_interface": wake?.port.name ?? "unknown", "wake_link": wake?.state.rawValue ?? "unknown", "traffic_counters": counters.map { ["interface": $0.name, "received_bytes": $0.received, "sent_bytes": $0.sent] as [String: Any] }, "primary_interface": state.primaryInterface ?? "unknown", "priority": priority.summary, "can_prefer_wifi": priority.canPreferWiFi, "can_prefer_cellular": priority.canPreferCellular, "milestone": 1, "status": state.status, "network": state.network, "device_count": state.deviceCount, "has_local_address": state.hasLocalAddress, "opens_usb": false, "sends_at": false]
         let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
         print(String(decoding: data, as: UTF8.self)); exit(0)
     }

@@ -74,7 +74,7 @@ final class DeviceSetup {
         guard devices.count == 1 else { throw ModemError.message("初始化需要恰好一只受支持模块；请检查连接，其他型号/接口不自动探测") }
         return devices[0]
     }
-    private func identify(_ channel: ATSession) throws -> SetupIdentity {
+    static func identify(_ channel: ATSession) throws -> SetupIdentity {
         try channel.synchronize()
         _ = try channel.command("AT")
         let model = try Self.payload(channel.command("AT+CGMM"), command: "AT+CGMM")
@@ -108,7 +108,7 @@ final class DeviceSetup {
         plan = nil
         let device = try singleDevice()
         let channel = try connect(device)
-        let identity = try identify(channel)
+        let identity = try Self.identify(channel)
         let backup = try loadBackup(for: identity)
         let token = UUID()
         plan = SetupPlan(token: token, device: device, identity: identity)
@@ -124,7 +124,7 @@ final class DeviceSetup {
             throw ModemError.message("设备已拔插或换口，请重新检查；未写入")
         }
         let channel = try connect(device)
-        let current = try identify(channel)
+        let current = try Self.identify(channel)
         guard current == plan.identity else { throw ModemError.message("设备或配置在检查后发生变化；未写入") }
         let target: Int
         if restoring {
